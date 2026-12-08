@@ -369,11 +369,32 @@ CREATE TABLE memory_index (
 | 抄什么 | 从哪抄 | 说明 |
 |---|---|---|
 | KV 驱逐 | `llama.cpp` **PR #27583**（StreamingLLM 式，`--kv-evict-sink` / `--kv-evict-window`） | 上游有就并入，**不自己写** |
+| 驱逐打分公式 | **TriAttention V3**（[TheTom/turboquant_plus](https://raw.githubusercontent.com/TheTom/turboquant_plus/baebe5745f01facb0e1ef8b6e85e07628c8d0438/docs/papers/triattention-v3.md) / [WeianMao/triattention](https://github.com/WeianMao/triattention)，Apache-2.0） | 按 RoPE 下"未来注意力贡献"给 token 打分、淘汰低分；**已跑在 llama.cpp 的 fork 上**。热度不高但可直接借公式 |
 | 块保存/换位恢复 + 注意力探针 | **EVOKE**（`llama_kv_block_save/load` + per-cell RoPE re-anchoring + `llama_attn_capture_*`） | 通道 B 的探针来源；16 GB 单卡可跑 |
 | 保留策略实验 | **UniKV**（rolling window、`UNIKV_SINK`） | 用它的测量方法定策略 |
-| 后台归档 + 检索同构实现 | **ClawMem**（watcher + embed timer + 本地观察模型） | 架构同构，但它面向 Claude Code，不是通用运行时 |
+| **归档 + 续接 + 可验证** | **remaind**（[pypi](https://pypi.org/project/remaind/0.6.6/)） | 最像我们的一条：raw event ledger + 结构化状态 + 检索记忆 + **哈希链校验** + 复接闸门；连"来源可信度标签"（user/tool/assistant）都有。**可参考它的账本结构与验证方式** |
+| 后台归档 + 注入同构实现 | **ClawMem** | watcher + embed timer + 本地观察模型；面向 Claude Code，不是通用运行时 |
+| 本地记忆库（SQLite） | **Mem-LLM**（[devemree/Mem-LLM](https://github.com/devemree/Mem-LLM)） | 每用户持久记忆（JSON/SQLite）+ llama.cpp 后端，结构最简单的一份参考 |
+| **注入时机** | **dsh-local-vector-memory**（DSH 插件） | 小 embedding 服务 + 单文件 SQLite，**每一步 agent 前检索注入**；正好是我们"不靠模型自觉"的现成示范 |
+| 多 server / 路由接入 | llama-mcp-bridge、pi-llama-cpp、dsh-local-llm-controller | 怎么把服务挂在 llama-server 前面、怎么管多实例 |
 | 上下文重排/去重 | **ContextPilot** | 减少 KV 重算、省上下文 |
-| 分层记忆结构 | **MemOS**（MemCube：明文/激活/参数）、**MemGPT/Letta** | 只抄分层思想，不抄整套 |
+| 分层记忆结构 | **MemOS**（MemCube）、**MemGPT/Letta** | 只抄分层思想，不抄整套 |
+
+### 9.1 选型结论：**先加服务，不直接改 llama**（2026-12-08 人问「直接改 llama 吗？还是加一个服务」）
+
+**分三档，按"能不能不改内核"排序，从最容易的一档开始：**
+
+| 档 | 做什么 | 要不要改内核 | 覆盖什么 |
+|---|---|---|---|
+| **0 · 零改动** | 用 llama.cpp 现成开关：`--slot-save-path` + `/slots` restore、`--context-shift`、`--cache-reuse`、`--ctx-checkpoints`、`--cache-idle-slots` | ❌ | "续上次"、"满了从最老丢"、前缀复用 |
+| **1 · 加服务**（第一版就做这个） | 独立进程：归档直写 + 索引 + 检索 + 注入（通道 A）+ 分档整理 | ❌ | **记忆的全部**（不失忆、跨客户端、可检索） |
+| **2 · 改内核** | 通道 B 探针（生成中注入）、双区驱逐 | ✅ | 只多"边想边查"这一件事 |
+
+**为什么不直接改 llama：**
+1. **改内核 = 锁死在 fork 上**：上游更新吃不到、编译链要自己维护（K80 编 sm_37 本来就麻烦）、出 bug 难定位。
+2. **通道 A 覆盖了"不失忆"的全部**——通道 B 只多"生成中联想"，收益要量出来再说。
+3. **档 2 已经有现成件**（PR #27583 的驱逐、TriAttention 的打分、EVOKE 的探针）——**先评估能否直接搬，别自己写**。
+4. **服务是可弃的**：不好用就停，llama.cpp 一根头发都不动；改内核不可弃，改坏了整条链都得回滚。
 
 ---
 
